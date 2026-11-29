@@ -3,7 +3,7 @@ name = "rcube"
 version = "0.2.1"
 edition = "2021"
 description = "A vim-style 3x3 speedcubing timer for the terminal"
-license = "MIT"
+license = "GPL-3.0"
 
 [dependencies]
 ratatui = "0.29"
