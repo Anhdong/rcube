@@ -400,10 +400,11 @@ fn badge_line(app: &App, now: Instant) -> (String, Style) {
 fn stats_lines(app: &App) -> Vec<Line<'static>> {
     let dim = Style::default().fg(DIM);
     let sel = app.selected;
-    let ao12 = if app.solves.is_empty() { None } else { stats::ao(&app.solves, sel, 12) };
-    let ao100 = if app.solves.is_empty() { None } else { stats::ao(&app.solves, sel, 100) };
+    // `ao` returns None for an out-of-range index, so an empty list is fine.
+    let ao12 = stats::ao(&app.solves, sel, 12);
+    let ao100 = stats::ao(&app.solves, sel, 100);
     let ao5 = app.stats.ao5.get(sel).copied().flatten();
-    let mean = stats::mean(&app.solves).map(fmt_cs).unwrap_or_else(|| "-".into());
+    let mean = app.stats.mean.map(fmt_cs).unwrap_or_else(|| "-".into());
 
     let best = app
         .stats

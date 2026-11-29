@@ -50,6 +50,16 @@ pub enum Phase {
     Running { start: Instant, penalty: Penalty },
 }
 
+impl Phase {
+    /// Where a failed hold goes back to: the inspection if there was one.
+    fn after_failed_hold(inspect_start: Option<Instant>) -> Phase {
+        match inspect_start {
+            Some(start) => Phase::Inspecting { start },
+            None => Phase::Idle,
+        }
+    }
+}
+
 pub struct App {
     pub store: Store,
     pub solves: Vec<Solve>,
@@ -241,18 +251,24 @@ impl App {
         true
     }
 
+    /// Common start of the pop-up key handlers. Returns the normalised key, or
+    /// `None` when the event must be ignored: space (tracked, never acted on),
+    /// key releases and Ctrl/Alt combinations (Esc is always allowed).
+    fn popup_key(&mut self, key: &KeyEvent, now: Instant) -> Option<(KeyCode, bool)> {
+        if self.swallow_space(key, now) || key.kind == KeyEventKind::Release {
+            return None;
+        }
+        if key.code != KeyCode::Esc && has_command_modifier(key) {
+            return None;
+        }
+        Some(normalize(key))
+    }
+
     /// Keys while the help window is open: close or scroll, nothing else.
     fn help_key(&mut self, key: KeyEvent, now: Instant) {
-        if self.swallow_space(&key, now) {
+        let Some((code, _)) = self.popup_key(&key, now) else {
             return;
-        }
-        if key.kind == KeyEventKind::Release {
-            return;
-        }
-        if key.code != KeyCode::Esc && has_command_modifier(&key) {
-            return;
-        }
-        let (code, _) = normalize(&key);
+        };
         let scroll = self.help_scroll.get();
         match code {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') | KeyCode::F(1) => {
@@ -271,19 +287,23 @@ impl App {
     /// Keys while the solve details window is open: close it, or browse to
     /// another solve (the window follows the selection). Nothing else.
     fn detail_key(&mut self, key: KeyEvent, now: Instant) {
-        if self.swallow_space(&key, now) {
+        let Some((code, shift)) = self.popup_key(&key, now) else {
             return;
-        }
-        if key.kind == KeyEventKind::Release {
-            return;
-        }
-        if key.code != KeyCode::Esc && has_command_modifier(&key) {
-            return;
-        }
-        let (code, shift) = normalize(&key);
-        let last = self.solves.len().saturating_sub(1);
+        };
         match code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => self.show_detail = false,
+            _ => {
+                self.navigate(code, shift);
+            }
+        }
+    }
+
+    /// Move the selection (vim keys + arrows); shared by the main screen and
+    /// the details window. `k h Up Left` = newer, `j l Down Right` = older,
+    /// `g`/Home = newest, `G`/End = oldest. Returns true for a navigation key.
+    fn navigate(&mut self, code: KeyCode, shift: bool) -> bool {
+        let last = self.solves.len().saturating_sub(1);
+        match code {
             KeyCode::Char('k') | KeyCode::Char('h') | KeyCode::Up | KeyCode::Left => {
                 self.selected = (self.selected + 1).min(last)
             }
@@ -293,8 +313,9 @@ impl App {
             KeyCode::Home => self.selected = last,
             KeyCode::End => self.selected = 0,
             KeyCode::Char('g') => self.selected = if shift { 0 } else { last },
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     /// Minimum time since the last accepted press, for a press in the current
@@ -439,10 +460,7 @@ impl App {
                 self.start_run(inspect_start, now);
             } else {
                 // Released too early: silently go back to where we were.
-                self.phase = match inspect_start {
-                    Some(start) => Phase::Inspecting { start },
-                    None => Phase::Idle,
-                };
+                self.phase = Phase::after_failed_hold(inspect_start);
             }
         }
     }
@@ -453,10 +471,7 @@ impl App {
         self.space_is_down = false;
         self.pending_release = None;
         if let Phase::Holding { inspect_start, .. } = self.phase {
-            self.phase = match inspect_start {
-                Some(start) => Phase::Inspecting { start },
-                None => Phase::Idle,
-            };
+            self.phase = Phase::after_failed_hold(inspect_start);
         }
         self.toast(why);
     }
@@ -502,17 +517,12 @@ impl App {
 
     fn cancel(&mut self, now: Instant) {
         match self.phase {
-            Phase::Idle => {}
-            Phase::Running { .. } => {
-                self.toast("solve discarded");
-                self.phase = Phase::Idle;
-                self.cooldown_until = Some(now + COOLDOWN);
-            }
-            _ => {
-                self.phase = Phase::Idle;
-                self.cooldown_until = Some(now + COOLDOWN);
-            }
+            Phase::Idle => return,
+            Phase::Running { .. } => self.toast("solve discarded"),
+            _ => {}
         }
+        self.phase = Phase::Idle;
+        self.cooldown_until = Some(now + COOLDOWN);
     }
 
     /// Everything that isn't the space bar.
@@ -556,20 +566,12 @@ impl App {
             return;
         }
 
+        // navigation; repeats allowed so holding j scrolls
+        if self.navigate(code, shift) || repeat {
+            return;
+        }
+
         match code {
-            // navigation (vim + arrows); repeats allowed so holding j scrolls
-            KeyCode::Char('k') | KeyCode::Char('h') | KeyCode::Up | KeyCode::Left => {
-                self.selected = (self.selected + 1).min(self.solves.len().saturating_sub(1))
-            }
-            KeyCode::Char('j') | KeyCode::Char('l') | KeyCode::Down | KeyCode::Right => {
-                self.selected = self.selected.saturating_sub(1)
-            }
-            KeyCode::Home => self.selected = self.solves.len().saturating_sub(1),
-            KeyCode::End => self.selected = 0,
-            KeyCode::Char('g') => {
-                self.selected = if shift { 0 } else { self.solves.len().saturating_sub(1) }
-            }
-            _ if repeat => {}
             KeyCode::Enter => {
                 if self.selected_solve().is_some() {
                     self.show_detail = true;
@@ -987,9 +989,18 @@ mod tests {
         assert_eq!(a.selected, 0);
         press(&mut a, KeyCode::Char('j'), t);
         assert_eq!(a.selected, 0);
+        // k h Up Left = newer (clamped at the newest)
         press(&mut a, KeyCode::Char('k'), t);
+        press(&mut a, KeyCode::Left, t);
+        press(&mut a, KeyCode::Char('h'), t);
+        assert_eq!(a.selected, 2);
+        // j l Down Right = older (clamped at the oldest)
         press(&mut a, KeyCode::Right, t);
         press(&mut a, KeyCode::Char('l'), t);
+        press(&mut a, KeyCode::Char('l'), t);
+        assert_eq!(a.selected, 0);
+        press(&mut a, KeyCode::Up, t);
+        press(&mut a, KeyCode::Up, t);
         assert_eq!(a.selected, 2);
 
         press(&mut a, KeyCode::Char('2'), t);
@@ -1215,5 +1226,19 @@ mod tests {
         press(&mut a, KeyCode::Esc, ms(t, 700));
         assert!(matches!(a.phase, Phase::Idle));
         assert_eq!(a.solves.len(), 2);
+    }
+
+    #[test]
+    fn esc_while_idle_does_nothing_and_cancel_starts_cooldown() {
+        let t = Instant::now();
+        let mut a = with_solves(1);
+        press(&mut a, KeyCode::Esc, t);
+        assert!(a.cooldown_until.is_none());
+        assert!(a.active_toast().is_none());
+
+        press(&mut a, SP, t); // inspecting
+        press(&mut a, KeyCode::Esc, ms(t, 50));
+        assert!(matches!(a.phase, Phase::Idle));
+        assert!(a.cooldown_until.is_some());
     }
 }

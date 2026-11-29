@@ -1,6 +1,6 @@
 //! Averages and records. All values are in centiseconds.
 
-use crate::store::Solve;
+use crate::store::{Penalty, Solve};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Avg {
@@ -29,7 +29,7 @@ pub fn fmt_avg(a: Option<Avg>) -> String {
 pub fn fmt_solve(s: &Solve) -> String {
     match s.effective_cs() {
         None => "DNF".to_string(),
-        Some(cs) if s.penalty == crate::store::Penalty::Plus2 => format!("{}+", fmt_cs(cs)),
+        Some(cs) if s.penalty == Penalty::Plus2 => format!("{}+", fmt_cs(cs)),
         Some(cs) => fmt_cs(cs),
     }
 }
@@ -57,15 +57,15 @@ pub fn ao(solves: &[Solve], end: usize, n: usize) -> Option<Avg> {
 
 /// Mean of all non-DNF solves.
 pub fn mean(solves: &[Solve]) -> Option<u64> {
-    let v: Vec<u64> = solves.iter().filter_map(|s| s.effective_cs()).collect();
-    if v.is_empty() {
-        None
-    } else {
-        Some(v.iter().sum::<u64>() / v.len() as u64)
-    }
+    let (sum, cnt) = solves
+        .iter()
+        .filter_map(|s| s.effective_cs())
+        .fold((0u64, 0u64), |(sum, cnt), cs| (sum + cs, cnt + 1));
+    (cnt > 0).then(|| sum / cnt)
 }
 
-/// Cached per-solve data, recomputed whenever the list changes.
+/// Cached per-solve data, recomputed whenever the list changes (so drawing a
+/// frame never has to walk the whole solve list).
 #[derive(Default)]
 pub struct Stats {
     /// ao5 ending at each solve.
@@ -73,44 +73,41 @@ pub struct Stats {
     /// Index of the best single (first one wins ties, so equalling a record
     /// is not "a new best").
     pub best_single: Option<usize>,
-    /// Index of the solve that ends the best ao5.
+    /// Index of the solve that ends the best ao5 (first one wins ties).
     pub best_ao5: Option<usize>,
+    /// Mean of all non-DNF solves.
+    pub mean: Option<u64>,
 }
 
 impl Stats {
     pub fn compute(solves: &[Solve]) -> Self {
         let ao5: Vec<Option<Avg>> = (0..solves.len()).map(|i| ao(solves, i, 5)).collect();
 
-        let mut best_single: Option<(usize, u64)> = None;
-        for (i, s) in solves.iter().enumerate() {
-            if let Some(cs) = s.effective_cs() {
-                if best_single.map_or(true, |(_, b)| cs < b) {
-                    best_single = Some((i, cs));
-                }
-            }
-        }
+        // `min_by_key` returns the first of several equal minima.
+        let best_single = solves
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.effective_cs().map(|cs| (i, cs)))
+            .min_by_key(|&(_, cs)| cs)
+            .map(|(i, _)| i);
 
-        let mut best_ao5: Option<(usize, u64)> = None;
-        for (i, a) in ao5.iter().enumerate() {
-            if let Some(Avg::Time(cs)) = a {
-                if best_ao5.map_or(true, |(_, b)| *cs < b) {
-                    best_ao5 = Some((i, *cs));
-                }
-            }
-        }
+        let best_ao5 = ao5
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| match a {
+                Some(Avg::Time(cs)) => Some((i, *cs)),
+                _ => None,
+            })
+            .min_by_key(|&(_, cs)| cs)
+            .map(|(i, _)| i);
 
-        Stats {
-            ao5,
-            best_single: best_single.map(|(i, _)| i),
-            best_ao5: best_ao5.map(|(i, _)| i),
-        }
+        Stats { ao5, best_single, best_ao5, mean: mean(solves) }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::Penalty;
 
     fn mk(ms: u64, p: Penalty) -> Solve {
         Solve::new(ms, p, String::new())
@@ -167,5 +164,24 @@ mod tests {
         let st = Stats::compute(&s);
         assert_eq!(st.best_ao5, Some(6));
         assert_eq!(st.ao5[3], None);
+    }
+
+    #[test]
+    fn best_ao5_first_occurrence_wins_ties() {
+        // ao5 at index 4 and index 5 are both 10.00
+        let s = times(&[10_000, 10_000, 10_000, 10_000, 10_000, 10_000]);
+        assert_eq!(Stats::compute(&s).best_ao5, Some(4));
+    }
+
+    #[test]
+    fn mean_ignores_dnf_and_is_cached() {
+        let mut s = times(&[10_000, 20_000, 30_000]);
+        s[2].penalty = Penalty::Dnf;
+        assert_eq!(mean(&s), Some(1500));
+        assert_eq!(Stats::compute(&s).mean, Some(1500));
+        assert_eq!(Stats::compute(&[]).mean, None);
+        s[0].penalty = Penalty::Dnf;
+        s[1].penalty = Penalty::Dnf;
+        assert_eq!(Stats::compute(&s).mean, None);
     }
 }

@@ -31,7 +31,7 @@ Dependencies: `ratatui`, `rand`, `serde`, `serde_json`.
 ### Options
 
 ```
---tap            never rely on key-release events
+--tap            start in tap mode (`t` inside rcube can still switch to hold mode)
 --no-inspect     disable the 15 s inspection
 --data <FILE>    use a different solves file
 -h, --help       show help
@@ -41,13 +41,16 @@ Dependencies: `ratatui`, `rand`, `serde`, `serde_json`.
 
 Press **`?`** (or `F1`) inside rcube to see the key bindings; `?`, `F1`, `Esc`
 or `q` closes the window again, `j` / `k` scroll it on small terminals. The
-help is available when no solve is in progress.
+help is available when the timer is idle (not during inspection or a solve).
+
+The results list shows the newest solve on top, so `k` moves up (newer) and
+`j` moves down (older).
 
 | Key                       | Action                                                          |
 |---------------------------|-----------------------------------------------------------------|
 | `space`                   | inspect, hold (turns green), release to start, `space` to stop  |
-| `h` `j` `k` `l`, arrows   | move between results (`k`/`h` = older, `j`/`l` = newer)         |
-| `g` / `G`, Home / End     | first / last result                                             |
+| `h` `j` `k` `l`, arrows   | move between results (`k` `h` `Up` `Left` = newer, `j` `l` `Down` `Right` = older) |
+| `g` / `G`, Home / End     | newest / oldest result                                          |
 | `Enter`                   | show the details of the selected result in a window             |
 | `2`                       | toggle +2 on the selected result                                |
 | `d`                       | toggle DNF on the selected result                               |
@@ -55,6 +58,7 @@ help is available when no solve is in progress.
 | `u`                       | undo the last delete                                            |
 | `r`                       | new scramble                                                    |
 | `y` / `Y`                 | copy the scramble / copy the selected result's scramble         |
+| `t`                       | switch between hold mode and tap mode                           |
 | `?` / `F1`                | show / hide the help window                                     |
 | `Esc`                     | cancel inspection, or discard a running solve                   |
 | `q`, `Ctrl-C`             | quit                                                            |
@@ -87,34 +91,41 @@ close it first. It is only available when no solve is in progress.
 Terminals normally report only key presses. rcube requests key-release
 events through the kitty keyboard protocol (supported by kitty, foot, Ghostty,
 recent Alacritty, and WezTerm with `enable_kitty_keyboard = true`). If the
-terminal does not support it (for example GNOME Terminal), rcube switches to
-**tap mode** automatically and shows `[tap mode]` in the footer:
-`space` = inspect, `space` = start, `space` = stop. Use `--tap` to force it.
+terminal does not support it (for example GNOME Terminal), rcube starts in
+**tap mode** and shows `[tap mode]` in the footer:
+`space` = inspect, `space` = start, `space` = stop. `--tap` starts in tap mode
+even on a capable terminal; `t` switches between the two modes at any time
+the timer is idle or inspecting (hold mode only if the terminal supports it).
 
 In hold mode, the first `space` starts the inspection. To start the solve, press
 and **hold** `space` until the timer turns green (0.3 s), then release. Letting
-go too early returns to the inspection and shows a hint.
+go too early silently returns to the inspection (or to idle if there is none);
+just try again.
 
-The timer cannot get stuck when the terminal's key releases don't match the
+The timer cannot get stuck when the terminal's key events don't match the
 physical key:
 
-- If a release arrives practically together with its press (under 15 ms, which
-  no finger can do), the terminal or multiplexer is fabricating releases. rcube
-  switches to tap mode immediately.
-- If you let go before the timer is green twice in a row, holding evidently
-  isn't being detected, and rcube switches to tap mode too. The first early
-  release shows how long the key was actually down ("released after 4 ms: ...").
-
+- Auto-repeat of a held key is ignored. Terminals report it either as a stream
+  of presses (presses less than 0.9 s after the previous space event while the
+  key is considered down) or, on X11-like systems, as "release + press" pairs
+  every ~25 ms. A release is held back for 40 ms, and a press right behind it
+  cancels it, so a held key stays held. Real releases keep their exact
+  timestamp, so the solve starts at the moment you let go.
 - If the terminal claims key-release support but never delivers a release, rcube
-  notices on the second press and falls back to tap mode on the fly.
+  notices on the second press and falls back to tap mode on the fly (with a
+  message).
 - If a single release is lost on a terminal that normally sends them (for
   example because the window lost focus mid-press), the next `space` press acts
   as that release. `Esc` always cancels.
 
-In tap mode a held key (auto-repeat) is told apart from deliberate taps: events
-within 0.8 s of the last accepted press, and events that follow each other
-within 0.12 s, are ignored. Repeatedly tapping `space` is never swallowed
-forever; the first tap after 0.8 s is accepted.
+In tap mode a held key (auto-repeat) is told apart from deliberate taps:
+space events that follow each other within 0.12 s are an auto-repeat stream and
+are ignored, and a press is also ignored when it comes too soon after the last
+accepted one: within 0.15 s when it would stop the timer (so sub-second solves
+can still be stopped) and within 0.7 s when it would start the solve after the
+inspection (the first auto-repeat of a held key arrives 0.25-0.66 s after the
+press). Repeatedly tapping `space` is never swallowed forever. After a solve
+ends, space is ignored for 0.15 s.
 
 ## Layout
 
@@ -191,7 +202,7 @@ src/ui.rs         rendering: results, timer, scramble panel, help and details wi
 src/big.rs        big block-letter font (three sizes, chosen to fit the window)
 src/cube.rs       sticker-level cube model used for the scramble preview
 src/scramble.rs   random-move scramble generator (20 moves, no redundant turns)
-src/stats.rs      ao5 / ao12 / ao100, mean, record tracking
+src/stats.rs      ao5 / ao12 / ao100, mean, record tracking (cached in `Stats`)
 src/store.rs      JSON persistence
 src/clipboard.rs  clipboard helpers
 ```
@@ -199,13 +210,13 @@ src/clipboard.rs  clipboard helpers
 ## Testing
 
 `cargo test` runs the unit tests covering cube moves and net orientation,
-scramble rules, averages with DNF and +2, the timer state machine in both hold
-and tap mode (including auto-repeat, lost key releases and terminals that never
-send releases), the help and details windows (opening, closing, browsing, space
-bookkeeping, timestamp formatting), storage round-trips, and rendering at many
-terminal sizes (panel geometry, the 5-solve results window and its scrolling,
-centred scramble text and statistics, the compact cube net, both pop-up
-windows, no panics).
+scramble rules, averages with DNF and +2, record and mean caching, the timer
+state machine in both hold and tap mode (including auto-repeat, lost key
+releases and terminals that never send releases), the help and details windows
+(opening, closing, browsing, space bookkeeping, timestamp formatting), storage
+round-trips, and rendering at many terminal sizes (panel geometry, the
+5-solve results window and its scrolling, centred scramble text and
+statistics, the compact cube net, both pop-up windows, no panics).
 
 The release binary was also driven through a pseudo-terminal, once as a legacy
 terminal (tap mode) and once emulating a kitty-protocol terminal (hold mode),

@@ -53,7 +53,15 @@ fn pipe_to(cmd: &str, args: &[&str], text: &str) -> bool {
         }
         // stdin dropped here -> EOF
     }
-    wait_briefly(&mut child)
+    let ok = wait_briefly(&mut child);
+    if matches!(child.try_wait(), Ok(None)) {
+        // Still serving the selection in the foreground: reap it in the
+        // background when it eventually exits, so it never lingers as a zombie.
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+    ok
 }
 
 /// The tools normally fork into the background to serve the selection, so the

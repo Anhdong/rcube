@@ -78,12 +78,22 @@ impl Solve {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+/// The file as it is read.
+#[derive(Deserialize)]
 struct FileData {
     format: String,
     version: u32,
     #[serde(default)]
     solves: Vec<Solve>,
+}
+
+/// The file as it is written: borrows the solves, so saving (which happens
+/// after every change) does not copy the whole list.
+#[derive(Serialize)]
+struct FileOut<'a> {
+    format: &'a str,
+    version: u32,
+    solves: Vec<&'a Solve>,
 }
 
 pub struct Store {
@@ -151,11 +161,10 @@ impl Store {
         let Some(path) = &self.path else {
             return Ok(());
         };
-        let mut all: Vec<Solve> = self.foreign.iter().chain(solves.iter()).cloned().collect();
+        let mut all: Vec<&Solve> = self.foreign.iter().chain(solves).collect();
         all.sort_by_key(|s| s.timestamp); // stable: keeps order of equal timestamps
-        let data = FileData { format: FORMAT.to_string(), version: VERSION, solves: all };
-        let json = serde_json::to_string_pretty(&data)
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e))?;
+        let data = FileOut { format: FORMAT, version: VERSION, solves: all };
+        let json = serde_json::to_string_pretty(&data).map_err(io::Error::other)?;
 
         let tmp = path.with_extension("json.tmp");
         let result = (|| {

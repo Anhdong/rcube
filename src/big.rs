@@ -59,15 +59,20 @@ pub fn render(text: &str, color: Color, max_w: u16, max_h: u16) -> Vec<Line<'sta
 
     for k in [2usize, 1] {
         if w * 2 * k <= max_w as usize && H * k <= max_h as usize {
+            // One pixel = 2k columns; build the two cell strings once instead
+            // of allocating one per pixel.
+            let on = "█".repeat(2 * k);
+            let off = " ".repeat(2 * k);
             let mut lines = Vec::with_capacity(H * k);
             for row in &px {
                 let s: String = row
                     .iter()
-                    .map(|&on| if on { "█" } else { " " }.repeat(2 * k))
+                    .map(|&lit| if lit { on.as_str() } else { off.as_str() })
                     .collect();
-                for _ in 0..k {
+                for _ in 1..k {
                     lines.push(Line::styled(s.clone(), style));
                 }
+                lines.push(Line::styled(s, style));
             }
             return lines;
         }
