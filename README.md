@@ -14,6 +14,7 @@ with [ratatui](https://ratatui.rs) and crossterm.
 - Results panel (bottom-left) sized for the last 5 solves; the selection scrolls through older ones
 - Details window for the highlighted solve (`Enter`): time, penalty, averages, date and scramble
 - Clean screen: all key bindings live in a help window, opened with `?`
+- Typing mode (`m`, or `--typing`): type a time like `1234` instead of timing it
 - Vim-style navigation and editing of results
 - Single-file JSON storage that is easy to back up
 - Works over SSH; clipboard copy via `wl-copy`, `xclip`, `xsel` or OSC 52
@@ -32,6 +33,7 @@ Dependencies: `ratatui`, `rand`, `serde`, `serde_json`.
 
 ```
 --tap            start in tap mode (`t` inside rcube can still switch to hold mode)
+--typing         start in typing mode (`m` inside rcube switches back to the timer)
 --no-inspect     disable the 15 s inspection
 --data <FILE>    use a different solves file
 -h, --help       show help
@@ -52,12 +54,13 @@ The results list shows the newest solve on top, so `k` moves up (newer) and
 | `h` `j` `k` `l`, arrows   | move between results (`k` `h` `Up` `Left` = newer, `j` `l` `Down` `Right` = older) |
 | `g` / `G`, Home / End     | newest / oldest result                                          |
 | `Enter`                   | show the details of the selected result in a window             |
-| `2`                       | toggle +2 on the selected result                                |
+| `2` or `+`                | toggle +2 on the selected result (in typing mode only `+`)      |
 | `d`                       | toggle DNF on the selected result                               |
 | `Delete` (or `x`)         | delete the selected result                                      |
 | `u`                       | undo the last delete                                            |
 | `r`                       | new scramble                                                    |
 | `y` / `Y`                 | copy the scramble / copy the selected result's scramble         |
+| `m`                       | switch between timer mode and typing mode                       |
 | `t`                       | switch between hold mode and tap mode                           |
 | `?` / `F1`                | show / hide the help window                                     |
 | `Esc`                     | cancel inspection, or discard a running solve                   |
@@ -65,6 +68,30 @@ The results list shows the newest solve on top, so `k` moves up (newer) and
 
 Ctrl/Alt combinations are never treated as commands (so `Ctrl-X` can not delete
 a solve); only `Ctrl-C` is special.
+
+### Typing mode
+
+For times you took with another timer (or a physical one), press `m` (or start
+with `--typing`). The clock then shows `--.--` and the timer is off: `space`
+does nothing. Only digits and one `.` are accepted:
+
+| Typed     | Time    | Rule                                                   |
+|-----------|---------|--------------------------------------------------------|
+| `1234`    | 12.34   | without a dot the digits are hundredths of a second    |
+| `5`       | 0.05    |                                                        |
+| `12.`     | 12.00   | a dot marks where the seconds end                      |
+| `.5`      | 0.50    |                                                        |
+| `.123`    | 0.12    | decimals beyond the second are cut off, not rounded    |
+
+The clock shows the time as it will be saved while you type. `Enter` saves it
+with the current scramble (`0.00` is refused), `Backspace` deletes a
+character, `Esc` clears the input. With nothing typed, `Enter` still opens the
+details window. Times up to 9999.99 s are accepted.
+
+All other keys keep working, with one change: `2` is a digit here, so use `+`
+(Shift-`=` on most layouts) to toggle +2. `t` (hold/tap) belongs to the timer
+and is ignored until you switch back with `m`. `m` is only available when no
+solve is in progress, and switching clears the typed input.
 
 ### Solve details window
 
@@ -203,6 +230,7 @@ src/big.rs        big block-letter font (three sizes, chosen to fit the window)
 src/cube.rs       sticker-level cube model used for the scramble preview
 src/scramble.rs   random-move scramble generator (20 moves, no redundant turns)
 src/stats.rs      ao5 / ao12 / ao100, mean, record tracking (cached in `Stats`)
+src/typed.rs      typing mode: parsing and limits of the typed time
 src/store.rs      JSON persistence
 src/clipboard.rs  clipboard helpers
 ```
@@ -210,7 +238,7 @@ src/clipboard.rs  clipboard helpers
 ## Testing
 
 `cargo test` runs the unit tests covering cube moves and net orientation,
-scramble rules, averages with DNF and +2, record and mean caching, the timer
+scramble rules, typed-time parsing and typing mode, averages with DNF and +2, record and mean caching, the timer
 state machine in both hold and tap mode (including auto-repeat, lost key
 releases and terminals that never send releases), the help and details windows
 (opening, closing, browsing, space bookkeeping, timestamp formatting), storage

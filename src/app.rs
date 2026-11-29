@@ -5,6 +5,7 @@ use crate::cube::Cube;
 use crate::scramble::{self, Move};
 use crate::stats::Stats;
 use crate::store::{Penalty, Solve, Store};
+use crate::typed;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -77,6 +78,10 @@ pub struct App {
     /// The terminal can report key releases, so `t` may switch to hold mode.
     pub can_hold: bool,
     pub inspection: bool,
+    /// Typing mode: the time is typed in (`input`) instead of being timed.
+    pub typing: bool,
+    /// The digits and `.` typed so far (typing mode).
+    pub input: String,
     pub should_quit: bool,
     /// Key-binding help window (`?`).
     pub show_help: bool,
@@ -104,11 +109,13 @@ pub struct App {
 }
 
 /// Normalise a key: letters to lowercase + a "shift" flag, and the kitty
-/// protocol's `/`+Shift to `?` (it reports the unshifted key plus a modifier).
+/// protocol's `/`+Shift to `?` and `=`+Shift to `+` (it reports the unshifted
+/// key plus a modifier).
 fn normalize(key: &KeyEvent) -> (KeyCode, bool) {
     let shift_mod = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
         KeyCode::Char('/') if shift_mod => (KeyCode::Char('?'), true),
+        KeyCode::Char('=') if shift_mod => (KeyCode::Char('+'), true),
         KeyCode::Char(c) => (
             KeyCode::Char(c.to_ascii_lowercase()),
             shift_mod || c.is_ascii_uppercase(),
@@ -142,6 +149,8 @@ impl App {
             hold_mode,
             can_hold: hold_mode,
             inspection,
+            typing: false,
+            input: String::new(),
             should_quit: false,
             show_help: false,
             show_detail: false,
@@ -226,6 +235,11 @@ impl App {
         }
         if self.show_detail {
             self.detail_key(key, now);
+            return;
+        }
+        if self.typing && key.code == KeyCode::Char(' ') {
+            // No timer in typing mode, but keep track of releases.
+            self.swallow_space(&key, now);
             return;
         }
         match (key.code, key.kind) {
@@ -506,12 +520,64 @@ impl App {
     fn stop_run(&mut self, now: Instant) {
         if let Phase::Running { start, penalty } = self.phase {
             let ms = now.saturating_duration_since(start).as_millis() as u64;
-            self.solves.push(Solve::new(ms, penalty, self.scramble.clone()));
-            self.selected = self.solves.len() - 1;
             self.phase = Phase::Idle;
             self.cooldown_until = Some(now + COOLDOWN);
-            self.new_scramble();
-            self.changed();
+            self.record(ms, penalty);
+        }
+    }
+
+    /// Store a finished solve (timed or typed) with the current scramble, select
+    /// it and move on to the next scramble.
+    fn record(&mut self, ms: u64, penalty: Penalty) {
+        self.solves.push(Solve::new(ms, penalty, self.scramble.clone()));
+        self.selected = self.solves.len() - 1;
+        self.new_scramble();
+        self.changed();
+    }
+
+    /// `m`: switch between timer mode and typing mode.
+    fn toggle_typing(&mut self) {
+        self.typing = !self.typing;
+        self.input.clear();
+        self.toast(if self.typing {
+            "typing mode: type the time, enter to save"
+        } else {
+            "timer mode"
+        });
+    }
+
+    /// Typing mode keys: digits and `.` build the time, Backspace edits it and
+    /// Enter saves it (with nothing typed Enter keeps its normal meaning).
+    /// Returns true when the key was used.
+    fn type_key(&mut self, code: KeyCode, shift: bool, repeat: bool) -> bool {
+        match code {
+            KeyCode::Char(c) if (c.is_ascii_digit() || c == '.') && !shift => {
+                if !repeat {
+                    typed::push(&mut self.input, c);
+                }
+                true
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+                true
+            }
+            KeyCode::Enter if !self.input.is_empty() => {
+                if !repeat {
+                    self.submit_input();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn submit_input(&mut self) {
+        match typed::parse(&self.input) {
+            Some(cs) if cs > 0 => {
+                self.input.clear();
+                self.record(cs * 10, Penalty::None);
+            }
+            _ => self.toast("type a time above 0.00"),
         }
     }
 
@@ -528,7 +594,11 @@ impl App {
     /// Everything that isn't the space bar.
     fn command(&mut self, key: KeyEvent, repeat: bool, now: Instant) {
         if key.code == KeyCode::Esc {
-            self.cancel(now);
+            if self.typing && !self.input.is_empty() {
+                self.input.clear();
+            } else {
+                self.cancel(now);
+            }
             return;
         }
         if has_command_modifier(&key) {
@@ -558,11 +628,20 @@ impl App {
         // So is switching between hold and tap mode.
         if let KeyCode::Char('t') = code {
             if !repeat {
-                self.toggle_mode();
+                if self.typing {
+                    self.toast("t only applies to the timer: press m first");
+                } else {
+                    self.toggle_mode();
+                }
             }
             return;
         }
         if !idle {
+            return;
+        }
+
+        // typing mode: digits and `.` go to the input, not to the commands below
+        if self.typing && self.type_key(code, shift, repeat) {
             return;
         }
 
@@ -581,7 +660,8 @@ impl App {
                 self.help_scroll.set(0);
                 self.show_help = true;
             }
-            KeyCode::Char('2') => self.toggle_penalty(Penalty::Plus2),
+            KeyCode::Char('2') | KeyCode::Char('+') => self.toggle_penalty(Penalty::Plus2),
+            KeyCode::Char('m') if !shift => self.toggle_typing(),
             KeyCode::Char('d') if !shift => self.toggle_penalty(Penalty::Dnf),
             KeyCode::Delete | KeyCode::Char('x') => self.delete_selected(),
             KeyCode::Char('u') => self.undo_delete(),
@@ -1240,5 +1320,147 @@ mod tests {
         press(&mut a, KeyCode::Esc, ms(t, 50));
         assert!(matches!(a.phase, Phase::Idle));
         assert!(a.cooldown_until.is_some());
+    }
+
+    fn typing_app() -> App {
+        let mut a = with_solves(0);
+        a.typing = true;
+        a
+    }
+
+    fn type_str(a: &mut App, s: &str, t: Instant) {
+        for c in s.chars() {
+            press(a, KeyCode::Char(c), t);
+        }
+    }
+
+    #[test]
+    fn typing_mode_saves_the_typed_time() {
+        let t = Instant::now();
+        let mut a = typing_app();
+        let scramble = a.scramble.clone();
+        type_str(&mut a, "1234", t);
+        assert_eq!(a.input, "1234");
+        press(&mut a, KeyCode::Enter, t);
+        assert_eq!(a.solves.len(), 1);
+        assert_eq!(a.solves[0].time_ms, 12_340);
+        assert_eq!(a.solves[0].penalty, Penalty::None);
+        assert_eq!(a.solves[0].scramble, scramble);
+        assert_ne!(a.scramble, scramble); // moved on to the next one
+        assert!(a.input.is_empty());
+        assert_eq!(a.selected, 0);
+        assert!(matches!(a.phase, Phase::Idle));
+    }
+
+    #[test]
+    fn typing_mode_dot_rules() {
+        let t = Instant::now();
+        for (typed, ms) in [
+            ("5", 50),
+            ("123", 1_230),
+            ("12.", 12_000),
+            (".5", 500),
+            (".123", 120),
+            ("9.8", 9_800),
+            ("12.345", 12_340),
+        ] {
+            let mut a = typing_app();
+            type_str(&mut a, typed, t);
+            press(&mut a, KeyCode::Enter, t);
+            assert_eq!(a.solves.len(), 1, "{typed}");
+            assert_eq!(a.solves[0].time_ms, ms, "{typed}");
+        }
+    }
+
+    #[test]
+    fn typing_mode_edits_and_rejects_bad_input() {
+        let t = Instant::now();
+        let mut a = typing_app();
+        type_str(&mut a, "1a2.3.4", t); // letters and a second dot are ignored
+        assert_eq!(a.input, "12.34");
+        press(&mut a, KeyCode::Backspace, t);
+        assert_eq!(a.input, "12.3");
+        press(&mut a, KeyCode::Esc, t);
+        assert!(a.input.is_empty());
+
+        // holding a key does not flood the input
+        press(&mut a, KeyCode::Char('1'), t);
+        a.on_key(key(KeyCode::Char('1'), KeyEventKind::Repeat), t);
+        assert_eq!(a.input, "1");
+
+        // zero is not a time
+        let mut a = typing_app();
+        type_str(&mut a, "0", t);
+        press(&mut a, KeyCode::Enter, t);
+        assert!(a.solves.is_empty());
+        assert_eq!(a.input, "0");
+        assert!(a.active_toast().is_some());
+    }
+
+    #[test]
+    fn typing_mode_keeps_the_other_commands() {
+        let t = Instant::now();
+        let mut a = typing_app();
+        type_str(&mut a, "1000", t);
+        press(&mut a, KeyCode::Enter, t);
+        type_str(&mut a, "2000", t);
+        press(&mut a, KeyCode::Enter, t);
+        assert_eq!(a.solves.len(), 2);
+
+        // `2` is a digit here; `+` (also Shift-`=` on kitty) toggles the penalty
+        press(&mut a, KeyCode::Char('2'), t);
+        assert_eq!(a.input, "2");
+        assert_eq!(a.solves[1].penalty, Penalty::None);
+        press(&mut a, KeyCode::Esc, t);
+        press(&mut a, KeyCode::Char('+'), t);
+        assert_eq!(a.solves[1].penalty, Penalty::Plus2);
+        press_mod(&mut a, KeyCode::Char('='), KeyModifiers::SHIFT, t);
+        assert_eq!(a.solves[1].penalty, Penalty::None);
+        press(&mut a, KeyCode::Char('d'), t);
+        assert_eq!(a.solves[1].penalty, Penalty::Dnf);
+        press(&mut a, KeyCode::Char('j'), t); // selection still moves
+        assert_eq!(a.selected, 0);
+
+        // with nothing typed, Enter shows the details
+        press(&mut a, KeyCode::Enter, t);
+        assert!(a.show_detail);
+    }
+
+    #[test]
+    fn typing_mode_has_no_timer() {
+        let t = Instant::now();
+        let mut a = typing_app();
+        press(&mut a, SP, t);
+        release(&mut a, SP, ms(t, 50));
+        press(&mut a, SP, ms(t, 1000));
+        assert!(matches!(a.phase, Phase::Idle));
+        assert!(a.solves.is_empty());
+        // t belongs to the timer
+        press(&mut a, KeyCode::Char('t'), ms(t, 1100));
+        assert!(a.hold_mode);
+        assert!(a.active_toast().is_some_and(|m| m.contains("press m")));
+    }
+
+    #[test]
+    fn m_switches_between_timer_and_typing() {
+        let t = Instant::now();
+        let mut a = with_solves(1);
+        assert!(!a.typing);
+        press(&mut a, KeyCode::Char('m'), t);
+        assert!(a.typing);
+        type_str(&mut a, "12", t);
+        press(&mut a, KeyCode::Char('m'), t);
+        assert!(!a.typing);
+        assert!(a.input.is_empty());
+        // and the timer works again
+        press(&mut a, SP, ms(t, 1000));
+        assert!(matches!(a.phase, Phase::Inspecting { .. }));
+        // not while inspecting
+        press(&mut a, KeyCode::Char('m'), ms(t, 1100));
+        assert!(!a.typing);
+        // Ctrl-M is not `m`
+        press(&mut a, KeyCode::Esc, ms(t, 1200));
+        press_mod(&mut a, KeyCode::Char('m'), KeyModifiers::CONTROL, ms(t, 1300));
+        assert!(!a.typing);
     }
 }

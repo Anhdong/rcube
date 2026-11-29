@@ -23,6 +23,7 @@ use crate::cube::Cube;
 use crate::scramble::Face;
 use crate::stats::{self, fmt_avg, fmt_cs, fmt_solve};
 use crate::store::Penalty;
+use crate::typed;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -299,6 +300,11 @@ fn timer_face(app: &App, now: Instant) -> (String, Color) {
     };
 
     match app.phase {
+        // typing mode: the clock only shows what is being typed
+        Phase::Idle if app.typing => (
+            typed::preview(&app.input),
+            if app.input.is_empty() { DIM } else { WHITE },
+        ),
         Phase::Idle => match app.selected_solve() {
             None => ("0.00".into(), WHITE),
             Some(s) if s.penalty == Penalty::Dnf => ("DNF".into(), RED),
@@ -369,6 +375,14 @@ fn badge_line(app: &App, now: Instant) -> (String, Style) {
     let green = Style::default().fg(GREEN).add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(DIM);
     match app.phase {
+        Phase::Idle if app.typing => (
+            if app.input.is_empty() {
+                "type the time, then enter".into()
+            } else {
+                "enter: save    esc: clear".into()
+            },
+            dim,
+        ),
         Phase::Idle => {
             if app.stats.best_single == Some(app.selected) && app.solves.len() > 1 {
                 ("★ best single ★".into(), green)
@@ -444,7 +458,9 @@ fn stats_lines(app: &App) -> Vec<Line<'static>> {
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
     let yellow = Style::default().fg(Color::Yellow);
     let mut spans = vec![Span::styled("?", yellow), Span::styled(" help", Style::default().fg(DIM))];
-    if !app.hold_mode {
+    if app.typing {
+        spans.push(Span::styled("   [typing]", yellow));
+    } else if !app.hold_mode {
         spans.push(Span::styled("   [tap mode]", yellow));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -465,21 +481,32 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
     };
     let heading = |t: &str| -> Line<'static> { Line::styled(format!(" {t}"), head) };
 
-    let mut v: Vec<Line<'static>> = vec![heading("Timer")];
-    if app.hold_mode {
-        v.push(row("space", "inspect, hold until green, release to start"));
-        v.push(row("", "press space again to stop"));
+    let mut v: Vec<Line<'static>> = Vec::new();
+    if app.typing {
+        v.push(heading("Typing"));
+        v.push(row("0-9 .", "type a time: 1234 = 12.34, 5 = 0.05"));
+        v.push(row("", "a dot marks the end of the seconds:"));
+        v.push(row("", "12. = 12.00, .5 = 0.50, .123 = 0.12"));
+        v.push(row("Enter", "save the time (nothing typed: details)"));
+        v.push(row("Backspace", "delete the last character"));
+        v.push(row("Esc", "clear the input"));
     } else {
-        v.push(row("space", "inspect, then tap to start, tap to stop"));
+        v.push(heading("Timer"));
+        if app.hold_mode {
+            v.push(row("space", "inspect, hold until green, release to start"));
+            v.push(row("", "press space again to stop"));
+        } else {
+            v.push(row("space", "inspect, then tap to start, tap to stop"));
+        }
+        v.push(row("Esc", "cancel inspection / discard a running solve"));
     }
-    v.push(row("Esc", "cancel inspection / discard a running solve"));
 
     v.push(Line::raw(""));
     v.push(heading("Results"));
     v.push(row("h j k l / arrows", "select: j l = older, k h = newer"));
     v.push(row("g / G, Home / End", "newest / oldest result"));
     v.push(row("Enter", "show details of the selected result"));
-    v.push(row("2", "toggle +2 on the selected result"));
+    v.push(row("2, +", "toggle +2 (typing mode: only +)"));
     v.push(row("d", "toggle DNF on the selected result"));
     v.push(row("Delete, x", "delete the selected result"));
     v.push(row("u", "undo the last delete"));
@@ -493,6 +520,7 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
     v.push(Line::raw(""));
     v.push(heading("General"));
     v.push(row("? / F1", "show / hide this help"));
+    v.push(row("m", "switch between timer and typing mode"));
     v.push(row("t", "switch between hold and tap mode"));
     v.push(row("q", "quit (Ctrl-C works anywhere)"));
 
@@ -510,7 +538,9 @@ fn help_lines(app: &App) -> Vec<Line<'static>> {
 
     v.push(Line::raw(""));
     v.push(Line::styled(
-        if app.hold_mode {
+        if app.typing {
+            " typing mode: the timer is off (m = timer)"
+        } else if app.hold_mode {
             " hold mode: key releases are reported (t = tap mode)"
         } else if app.can_hold {
             " tap mode: space starts and stops (t = hold mode)"
@@ -1044,5 +1074,59 @@ mod tests {
         assert_eq!(timer_face(&app, Instant::now()).1, WHITE);
         app.solves[0].penalty = Penalty::Dnf;
         assert_eq!(timer_face(&app, Instant::now()), ("DNF".to_string(), RED));
+    }
+
+    #[test]
+    fn typing_mode_clock_shows_placeholder_then_the_input() {
+        let mut app = App::new(Store::memory(), solves(3), true, true);
+        app.typing = true;
+        // even with solves present the clock does not show one
+        assert_eq!(timer_face(&app, Instant::now()), ("--.--".to_string(), DIM));
+        app.input = "1234".into();
+        assert_eq!(timer_face(&app, Instant::now()), ("12.34".to_string(), WHITE));
+        app.input = "12.".into();
+        assert_eq!(timer_face(&app, Instant::now()).0, "12.00");
+        app.input = ".123".into();
+        assert_eq!(timer_face(&app, Instant::now()).0, "0.12");
+        app.input = "6234".into();
+        assert_eq!(timer_face(&app, Instant::now()).0, "1:02.34");
+    }
+
+    #[test]
+    fn typing_mode_footer_hints_and_help() {
+        let mut app = App::new(Store::memory(), solves(3), false, true);
+        let timer = screen(&app, 120, 40);
+        assert!(timer.contains("[tap mode]") && !timer.contains("[typing]"));
+
+        app.typing = true;
+        let typing = screen(&app, 120, 40);
+        assert!(typing.contains("[typing]") && !typing.contains("[tap mode]"));
+        assert!(typing.contains("type the time, then enter"));
+        app.input = "12".into();
+        assert!(screen(&app, 120, 40).contains("enter: save"));
+
+        app.show_help = true;
+        let help = screen(&app, 120, 60);
+        for shown in ["Typing", "type a time", "Backspace", "typing mode", "timer and typing"] {
+            assert!(help.contains(shown), "{shown:?} missing from the typing help");
+        }
+        assert!(!help.contains("hold until green"));
+    }
+
+    #[test]
+    fn typing_mode_renders_at_many_sizes_without_panicking() {
+        for n in [0, 6] {
+            for (w, h) in SIZES {
+                for input in ["", "1234", "9999.99"] {
+                    let mut app = App::new(Store::memory(), solves(n), true, true);
+                    app.typing = true;
+                    app.input = input.into();
+                    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+                    t.draw(|f| draw(f, &app)).unwrap();
+                    app.show_help = true;
+                    t.draw(|f| draw(f, &app)).unwrap();
+                }
+            }
+        }
     }
 }

@@ -5,6 +5,7 @@ mod cube;
 mod scramble;
 mod stats;
 mod store;
+mod typed;
 mod ui;
 
 use app::App;
@@ -30,6 +31,9 @@ OPTIONS:
         --tap            Start in tap mode (space = inspect/start/stop).
                          Chosen automatically when the terminal can't report
                          key releases; press t inside rcube to switch
+        --typing         Start in typing mode: type the time instead of timing
+                         it (1234 = 12.34, 12. = 12.00, .123 = 0.12);
+                         press m inside rcube to switch
         --no-inspect     Disable the 15 second inspection
         --data <FILE>    Use a different solves file
     -h, --help           Show this help
@@ -38,6 +42,7 @@ KEYS:
     ?                press inside rcube for the full list of key bindings
     space            inspect -> hold (green) -> release to start -> space to stop
     t                switch between hold mode and tap mode
+    m                switch between timer mode and typing mode
     q or Ctrl-C      quit
 
 DATA:
@@ -47,12 +52,13 @@ DATA:
 
 struct Options {
     tap: bool,
+    typing: bool,
     inspect: bool,
     data: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Options, String> {
-    let mut o = Options { tap: false, inspect: true, data: None };
+    let mut o = Options { tap: false, typing: false, inspect: true, data: None };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -61,6 +67,7 @@ fn parse_args() -> Result<Options, String> {
                 std::process::exit(0);
             }
             "--tap" => o.tap = true,
+            "--typing" => o.typing = true,
             "--no-inspect" => o.inspect = false,
             "--data" => {
                 o.data = Some(args.next().ok_or("--data needs a file path")?.into());
@@ -105,6 +112,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     app.can_hold = enhanced;
     app.hold_mode = enhanced && !opts.tap;
+    app.typing = opts.typing;
 
     let result = run(&mut terminal, &mut app);
 
